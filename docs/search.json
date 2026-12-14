@@ -1,5 +1,54 @@
 [
   {
+    "objectID": "churn.html",
+    "href": "churn.html",
+    "title": "Who Is About to Leave? Predicting Customer Churn",
+    "section": "",
+    "text": "A telecom company loses customers every month. In our data 26.5% of customers left, taking about 1.7 million USD a year in monthly bills with them. Our question: which customers are about to leave, and who should get a retention offer?"
+  },
+  {
+    "objectID": "churn.html#the-question",
+    "href": "churn.html#the-question",
+    "title": "Who Is About to Leave? Predicting Customer Churn",
+    "section": "",
+    "text": "A telecom company loses customers every month. In our data 26.5% of customers left, taking about 1.7 million USD a year in monthly bills with them. Our question: which customers are about to leave, and who should get a retention offer?"
+  },
+  {
+    "objectID": "churn.html#data-and-methods",
+    "href": "churn.html#data-and-methods",
+    "title": "Who Is About to Leave? Predicting Customer Churn",
+    "section": "Data and methods",
+    "text": "Data and methods\n\nData: Telco Customer Churn (IBM sample data, Kaggle), 7,043 customers and 19 predictors\nIs it real? A two-sample t-test on monthly charges\nModels: logistic regression (full and small), LDA, QDA, naive Bayes and KNN, on a 70/30 validation split\nChecking: 10-fold cross-validation for the logistic models\nDecision: odds ratios to explain churn, and a profit curve to choose who gets the offer"
+  },
+  {
+    "objectID": "churn.html#what-we-found",
+    "href": "churn.html#what-we-found",
+    "title": "Who Is About to Leave? Predicting Customer Churn",
+    "section": "What we found",
+    "text": "What we found\n\nWho leaves: month-to-month customers leave 15 times more often than two-year customers (42.7% vs 2.8%). Fiber optic, electronic check and first-year customers leave more too.\nIt is not luck: leavers pay 13.1 USD more per month (p &lt; 0.001).\nBest model: logistic regression, 81.3% accuracy against 74.2% for simply saying “nobody leaves”. That is why we also look at recall and precision:\n\n\n\n\n\n\nModel\nAccuracy\nRecall\nPrecision\n\n\n\n\nBaseline: nobody leaves\n74.2%\n0.0%\nn/a\n\n\nLogistic (full)\n81.3%\n56.0%\n66.2%\n\n\nLogistic (small)\n80.0%\n52.1%\n63.8%\n\n\nLDA\n80.7%\n56.3%\n64.5%\n\n\nQDA\n75.3%\n75.2%\n51.5%\n\n\nNaive Bayes\n77.7%\n68.3%\n55.4%\n\n\nKNN (k = 20)\n78.9%\n46.2%\n62.4%"
+  },
+  {
+    "objectID": "churn.html#recommendation",
+    "href": "churn.html#recommendation",
+    "title": "Who Is About to Leave? Predicting Customer Churn",
+    "section": "Recommendation",
+    "text": "Recommendation\nSend the retention offer to every customer whose churn probability is above 0.25. That reaches 78.5% of the customers who leave and earns about 189 thousand USD, assuming the offer costs one month of charges, keeps 30% of the leavers who get it, and a lost customer costs 12 months of charges."
+  },
+  {
+    "objectID": "churn.html#the-presentation",
+    "href": "churn.html#the-presentation",
+    "title": "Who Is About to Leave? Predicting Customer Churn",
+    "section": "The presentation",
+    "text": "The presentation\n\n\nIf the slides do not load, download the PowerPoint."
+  },
+  {
+    "objectID": "churn.html#files",
+    "href": "churn.html#files",
+    "title": "Who Is About to Leave? Predicting Customer Churn",
+    "section": "Files",
+    "text": "Files\n\nPresentation code (churn_project.qmd)\nData (telco_churn.csv)\nAll project files on GitHub"
+  },
+  {
     "objectID": "about.html",
     "href": "about.html",
     "title": "Team introduction",

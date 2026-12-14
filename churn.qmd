@@ -1,0 +1,54 @@
+---
+title: "Who Is About to Leave? Predicting Customer Churn"
+subtitle: "Final project · Data Science and Machine Learning for Business, NCCU · Prof. Richard Bui"
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| include: false
+#run the presentation's own code so every number here matches the slides
+old_wd <- setwd("FINAL-PROJECT-CHURN")
+source(knitr::purl("churn_project.qmd", output = tempfile(), quiet = TRUE))
+setwd(old_wd)
+```
+
+## The question
+
+A telecom company loses customers every month. In our data **`r churn_rate`%** of customers left, taking about **`r lost_year_m` million USD a year** in monthly bills with them. Our question: **which customers are about to leave, and who should get a retention offer?**
+
+## Data and methods
+
+-   **Data:** [Telco Customer Churn](https://www.kaggle.com/datasets/blastchar/telco-customer-churn) (IBM sample data, Kaggle), `r format(n_cust, big.mark = ",")` customers and `r n_pred` predictors
+-   **Is it real?** A two-sample t-test on monthly charges
+-   **Models:** logistic regression (full and small), LDA, QDA, naive Bayes and KNN, on a `r train_pct`/`r 100 - train_pct` validation split
+-   **Checking:** 10-fold cross-validation for the logistic models
+-   **Decision:** odds ratios to explain churn, and a profit curve to choose who gets the offer
+
+## What we found
+
+-   **Who leaves:** month-to-month customers leave **`r times_m2m` times more often** than two-year customers (`r rate_m2m`% vs `r rate_2y`%). Fiber optic, electronic check and first-year customers leave more too.
+-   **It is not luck:** leavers pay `r gap_mean` USD more per month (`r fmt_p2(t_res$p.value)`).
+-   **Best model:** logistic regression, **`r best_acc`% accuracy** against `r base_acc`% for simply saying "nobody leaves". That is why we also look at recall and precision:
+
+```{r}
+kable(model_tbl)
+```
+
+## Recommendation
+
+Send the retention offer to every customer whose churn probability is above **`r best_cut`**. That reaches `r catch_best`% of the customers who leave and earns about **`r profit_k_year` thousand USD**, assuming the offer costs one month of charges, keeps `r save_pct`% of the leavers who get it, and a lost customer costs `r loss_months` months of charges.
+
+## The presentation
+
+<iframe src="https://view.officeapps.live.com/op/embed.aspx?src=https%3A%2F%2Fsilviafaro.github.io%2FFinal-Project-DSML%2FFINAL-PROJECT-CHURN%2Fchurn_project.pptx" width="100%" height="520" frameborder="0" title="Churn project presentation"></iframe>
+
+If the slides do not load, [download the PowerPoint](FINAL-PROJECT-CHURN/churn_project.pptx).
+
+## Files
+
+-   [Presentation code (churn_project.qmd)](https://github.com/SilviaFaro/Final-Project-DSML/blob/main/FINAL-PROJECT-CHURN/churn_project.qmd)
+-   [Data (telco_churn.csv)](https://github.com/SilviaFaro/Final-Project-DSML/blob/main/FINAL-PROJECT-CHURN/data/raw/telco_churn.csv)
+-   [All project files on GitHub](https://github.com/SilviaFaro/Final-Project-DSML/tree/main/FINAL-PROJECT-CHURN)

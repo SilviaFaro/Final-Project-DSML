@@ -9,6 +9,8 @@ website:
       - href: index.qmd
         text: Home
       - about.qmd
+      - href: churn.qmd
+        text: Churn Project
 
 format:
   html:
