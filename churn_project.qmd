@@ -1,0 +1,630 @@
+---
+title: "Who Is About to Leave?"
+subtitle: "Predicting customer churn at a telecom company · Data Science and Machine Learning for Business, NCCU · Prof. Richard Bui"
+author: "Silvia Faro Veltens & Clàudia Moliner Calvet"
+format:
+  pptx:
+    slide-level: 2
+    reference-doc: churn_template.pptx 
+    fig-width: 10
+    fig-height: 4.8
+    fig-dpi: 200
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+::: {.notes}
+Good morning. We are Silvia and Clàudia. Our project is about customer churn at a telecom company: customers who cancel their subscription. Our business question is simple: which customers are about to leave, and who should get a retention offer? We use only the methods from the course: t-tests, logistic regression, LDA, QDA, naive Bayes, KNN, the validation set and cross-validation.
+:::
+
+```{r}
+#| label: setup
+library(MASS) #lda() and qda() (ch4 lab). loaded before tidyverse so dplyr's select() wins
+library(tidyverse)
+library(e1071) #naiveBayes() (ch4 lab)
+library(class) #knn() (ch4 lab)
+library(boot) #cv.glm() (ch5 lab)
+library(knitr) #kable() tables, they work in pptx
+
+# Data: "Telco Customer Churn" (IBM sample data), Kaggle
+# https://www.kaggle.com/datasets/blastchar/telco-customer-churn
+Data <- read_csv("data/raw/telco_churn.csv")
+
+#tidyup column names with base R: "TotalCharges" to "totalcharges", "customerID" to "customerid"
+names(Data) <- tolower(gsub("[^A-Za-z0-9]+", "_", names(Data)))
+
+no_service <- c("No internet service",
+                "No phone service")
+Data <- Data %>%
+  select(-customerid) %>% #an id, not a predictor
+  mutate(totalcharges = replace_na(totalcharges, 0),
+         seniorcitizen = ifelse(seniorcitizen == 1, "Yes", "No"), #0/1 to No/Yes
+         across(where(is.character),
+                ~ ifelse(.x %in% no_service, "No", .x)),
+         across(where(is.character), as.factor),
+         churn = factor(churn, levels = c("No", "Yes")))
+Data <- as.data.frame(Data) #plain data frame, as in the labs
+
+theme_pres <- theme_minimal(base_size = 16) + theme(legend.position = "none")
+churn_cols <- c("No" = "darkgreen", "Yes" = "darkred")
+
+pct <- function(x) round(x * 100, 1)
+fmt_p2 <- function(p) ifelse(p < 0.001, "p < 0.001", paste0("p = ", round(p, 3)))
+
+#CALCULATIONS: why churn matters
+n_cust <- nrow(Data)
+n_pred <- ncol(Data) - 1 
+n_blank <- sum(Data$tenure == 0) 
+n_churn<- sum(Data$churn == "Yes")
+churn_rate <- pct(mean(Data$churn == "Yes"))
+one_in<- round(1 / mean(Data$churn == "Yes")) 
+lost_month <- round(sum(Data$monthlycharges[Data$churn == "Yes"])) 
+lost_year_m <- round(lost_month * 12 / 1e6, 1) #same, over a year, in millions
+avg_bill<- round(mean(Data$monthlycharges))
+
+overall_tbl <- Data %>%
+  count(churn) %>%
+  mutate(share = n / sum(n) * 100)
+
+#CALCULATIONS: EDA
+contract_tbl <- Data %>%
+  group_by(contract) %>%
+  summarize(rate = mean(churn == "Yes") * 100, customers = n(), .groups = "drop")
+rate_m2m <- round(contract_tbl$rate[contract_tbl$contract == "Month-to-month"], 1)
+rate_1y  <- round(contract_tbl$rate[contract_tbl$contract == "One year"], 1)
+rate_2y  <- round(contract_tbl$rate[contract_tbl$contract == "Two year"], 1)
+times_m2m <- round(rate_m2m / rate_2y) #month-to-month vs two-year churn rate
+share_m2m <- pct(mean(Data$contract == "Month-to-month"))
+
+med_ten_stay  <- median(Data$tenure[Data$churn == "No"])
+med_ten_churn <- median(Data$tenure[Data$churn == "Yes"])
+churn_year1   <- pct(mean(Data$churn[Data$tenure <= 12] == "Yes")) 
+
+#Statistical test: two-sample t-test
+#H0: churners and stayers pay the same average monthly charges
+t_res <- t.test(monthlycharges ~ churn, data = Data)
+mean_stay  <- round(mean(Data$monthlycharges[Data$churn == "No"]), 1)
+mean_churn <- round(mean(Data$monthlycharges[Data$churn == "Yes"]), 1)
+gap_mean <- round(mean_churn - mean_stay, 1)
+ci_gap <- round(-t_res$conf.int, 1) #range for the true gap (churn minus stay)
+
+ci_tbl <- Data %>%
+  group_by(churn) %>%
+  summarize(avg  = mean(monthlycharges),
+            low  = t.test(monthlycharges)$conf.int[1],
+            high = t.test(monthlycharges)$conf.int[2],
+            .groups = "drop")
+
+#VALIDATION SET (ch5 lab): 70% train, 30% test
+set.seed(1)
+train <- sample(n_cust, round(0.7 * n_cust))
+Data.test  <- Data[-train, ]
+churn.test <- Data$churn[-train]
+n.test     <- nrow(Data.test)
+train_pct  <- round(length(train) / n_cust * 100)
+cut_default <- 0.5 #lab rule: predict "Yes" if probability > 0.5
+
+#accuracy, recall and precision computed by hand from the confusion matrix
+get_metrics <- function(pred, truth) {
+  cm <- table(factor(pred, levels = c("No", "Yes")), truth) #factor so the "Yes" row always exists
+  c(Accuracy  = mean(pred == truth),
+    Recall    = cm["Yes", "Yes"] / sum(cm[, "Yes"]), 
+    Precision = cm["Yes", "Yes"] / sum(cm["Yes", ]))
+}
+
+#baseline: predict that nobody leaves
+base.pred <- rep("No", n.test)
+m_base <- get_metrics(base.pred, churn.test)
+m_base["Precision"] <- NA 
+base_acc <- pct(m_base["Accuracy"])
+
+#MODELS (ch4 lab syntax)
+#logistic regression, full model: all predictors
+glm.fits <- glm(churn ~ ., data = Data, family = binomial, subset = train)
+glm.probs <- predict(glm.fits, Data.test, type = "response")
+glm.pred <- rep("No", n.test)
+glm.pred[glm.probs > cut_default] <- "Yes"
+cm_full <- table(glm.pred, churn.test) #confusion matrix
+m_full <- get_metrics(glm.pred, churn.test)
+
+#logistic regression, small model: 7 predictors that are clear to explain
+small_formula <- churn ~ contract + tenure + internetservice + paymentmethod +
+  paperlessbilling + techsupport + onlinesecurity
+n_small <- length(all.vars(small_formula)) - 1
+glm.fits2 <- glm(small_formula, data = Data, family = binomial, subset = train)
+glm.probs2 <- predict(glm.fits2, Data.test, type = "response")
+glm.pred2 <- rep("No", n.test)
+glm.pred2[glm.probs2 > cut_default] <- "Yes"
+cm_small <- table(glm.pred2, churn.test)
+m_small <- get_metrics(glm.pred2, churn.test)
+
+#lda: all predictors
+lda.fit <- lda(churn ~ ., data = Data, subset = train)
+lda.class <- predict(lda.fit, Data.test)$class
+m_lda <- get_metrics(lda.class, churn.test)
+
+#qda: all predictors fit (no rank deficiency in either class), so no need to drop any
+qda.fit <- qda(churn ~ ., data = Data, subset = train)
+qda.class <- predict(qda.fit, Data.test)$class
+m_qda <- get_metrics(qda.class, churn.test)
+
+#naive bayes: all predictors
+nb.fit <- naiveBayes(churn ~ ., data = Data, subset = train)
+nb.class <- predict(nb.fit, Data.test)
+m_nb <- get_metrics(nb.class, churn.test)
+
+#knn: only numeric columns, scaled so dollars do not swamp months
+knn_vars <- c("tenure", "monthlycharges", "totalcharges")
+standardized.X <- scale(Data[, knn_vars])
+train.X <- standardized.X[train, ]
+test.X  <- standardized.X[-train, ]
+train.Y <- Data$churn[train]
+k_values <- c(1, 5, 10, 20, 50)
+knn_acc <- rep(0, length(k_values))
+for (i in 1:length(k_values)) {
+  set.seed(1) #knn breaks ties at random
+  knn.pred <- knn(train.X, test.X, train.Y, k = k_values[i])
+  knn_acc[i] <- mean(knn.pred == churn.test)
+}
+best_k <- k_values[which.max(knn_acc)]
+set.seed(1)
+knn.pred <- knn(train.X, test.X, train.Y, k = best_k)
+m_knn <- get_metrics(knn.pred, churn.test)
+
+#model comparison table
+model_tbl <- as.data.frame(rbind(m_base, m_full, m_small, m_lda, m_qda, m_nb, m_knn)) %>%
+  mutate(Model = c("Baseline: nobody leaves", "Logistic (full)", "Logistic (small)",
+                   "LDA", "QDA", "Naive Bayes", paste0("KNN (k = ", best_k, ")")),
+         across(c(Accuracy, Recall, Precision), ~ paste0(format(pct(.x), nsmall = 1), "%"))) %>%
+  select(Model, Accuracy, Recall, Precision)
+model_tbl$Precision[1] <- "n/a"
+rownames(model_tbl) <- NULL
+
+acc_all <- c(m_full["Accuracy"], m_small["Accuracy"], m_lda["Accuracy"],
+              m_qda["Accuracy"], m_nb["Accuracy"], m_knn["Accuracy"])
+best_acc <- pct(max(acc_all))
+gain_acc <- round(best_acc - base_acc, 1)
+rec_full <- pct(m_full["Recall"])
+rec_qda<- pct(m_qda["Recall"])
+prec_qda <- pct(m_qda["Precision"])
+miss_full <- cm_full["No", "Yes"]
+
+#CROSS-VALIDATION (ch5 lab): 10-fold, error = share of wrong predictions
+cost <- function(r, pi = 0) mean(abs(r - pi) > 0.5)
+glm.fit.full <- glm(churn ~ ., data = Data,
+                    family = binomial)
+glm.fit.small <- glm(small_formula, data = Data, family = binomial)
+set.seed(1)
+cv_full  <- cv.glm(Data, glm.fit.full, cost, K = 10)$delta[1]
+set.seed(1) #same folds for both models
+cv_small <- cv.glm(Data, glm.fit.small, cost, K = 10)$delta[1]
+cv_full_pct  <- pct(cv_full)
+cv_small_pct <- pct(cv_small)
+cv_gap <- round(cv_small_pct - cv_full_pct, 1)
+
+#ODDS RATIOS: small logistic model fit on all customers
+or <- exp(coef(glm.fit.small))
+or_m2m <- round(1 / or["contractTwo year"], 1) #month-to-month vs two-year
+or_1y <- round(1 / or["contractOne year"], 1) #month-to-month vs one-year
+or_fiber <- round(or["internetserviceFiber optic"], 1) #fiber vs dsl
+or_echeck <- round(or["paymentmethodElectronic check"], 1) #e-check vs bank transfer
+or_year <- round((1 - or["tenure"]^12) * 100) #% lower odds per extra year of tenure
+or_tech <- round((1 - or["techsupportYes"]) * 100) #% lower odds with tech support
+or_sec<- round((1 - or["onlinesecurityYes"]) * 100) #% lower odds with online security
+
+or_tbl <- tibble(term = names(or), odds_ratio = or) %>%
+  filter(term != "(Intercept)") %>%
+  mutate(term = recode(term,
+           "contractOne year" = "One-year contract",
+           "contractTwo year" = "Two-year contract",
+           "tenure" = "Each extra month",
+           "internetserviceFiber optic" = "Fiber optic",
+           "internetserviceNo" = "No internet",
+           "paymentmethodCredit card (automatic)" = "Credit card",
+           "paymentmethodElectronic check" = "Electronic check",
+           "paymentmethodMailed check" = "Mailed check",
+           "paperlessbillingYes" = "Paperless billing",
+           "techsupportYes" = "Has tech support",
+           "onlinesecurityYes" = "Has online security"),
+         Effect = ifelse(odds_ratio > 1, "Raises churn", "Lowers churn"),
+         term = reorder(term, odds_ratio))
+
+#BUSINESS PAYOFF: profit of a retention offer at each cut-off (small logistic model, test set)
+offer_months <- 1 #assumption: the offer costs 1 month of the customer's charges
+save_rate <- 0.3 #assumption: the offer keeps 30% of the churners who get it
+loss_months <- 12 #assumption: a lost customer costs 12 months of charges
+bill    <- Data.test$monthlycharges
+churner <- churn.test == "Yes"
+cutoffs <- seq(0.1, 0.9, by = 0.05)
+profit <- rep(0, length(cutoffs))
+for (i in 1:length(cutoffs)) {
+  target <- glm.probs2 > cutoffs[i] #who gets the offer
+  kept  <- sum(save_rate * loss_months *
+               bill[target & churner]) #money kept
+  spent <- sum(offer_months * bill[target]) #offers
+  profit[i] <- kept - spent
+}
+profit_tbl <- tibble(cutoff = cutoffs, profit = profit)
+best_cut <- cutoffs[which.max(profit)]
+best_profit <- round(max(profit))
+profit_05   <- round(profit[cutoffs == cut_default])
+extra_vs_05 <- round((best_profit / profit_05 - 1) * 100) #% more profit than the default 0.5
+target_best <- glm.probs2 > best_cut
+n_target<- sum(target_best)
+pct_target<- pct(mean(target_best))
+catch_best<- pct(sum(target_best & churner) / sum(churner)) #% of churners who get the offer
+prec_best <- pct(sum(target_best & churner) / n_target)
+break_even  <- pct(offer_months / (save_rate * loss_months)) #precision needed to break even
+profit_k_year <- round(best_profit * (n_cust / n.test) / 1000) #scaled to all customers, thousands
+save_pct <- save_rate * 100
+```
+
+## Why churn matters
+
+:::: {.columns}
+
+::: {.column width="50%"}
+```{r}
+#| fig-width: 5.5
+#| fig-height: 4.5
+overall_tbl %>%
+  ggplot(aes(x = churn, y = share, fill = churn)) +
+  geom_col() +
+  geom_text(aes(label = paste0(round(share, 1), "%")), vjust = -0.4, size = 6) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) + #room for the labels
+  scale_fill_manual(values = churn_cols) +
+  scale_x_discrete(labels = c("No" = "Stayed", "Yes" = "Left")) +
+  labs(title = paste0("About 1 in ", one_in, " customers left"),
+       x = NULL, y = "% of customers") +
+  theme_pres
+```
+:::
+
+::: {.column width="50%"}
+- **`r format(n_churn, big.mark = ",")` of `r format(n_cust, big.mark = ",")` customers left** (`r churn_rate`%)
+- They paid **`r format(lost_month, big.mark = ",")` USD per month**
+- That is about **`r lost_year_m` million USD a year** walking out
+- Keeping a customer is cheaper than finding a new one
+- **Question:** who is about to leave, and who should get a retention offer?
+:::
+
+::::
+
+::: {.notes}
+Telecom companies live on monthly subscriptions, so every customer who leaves takes a monthly bill with them. In our data `r churn_rate`% of customers left, about 1 in `r one_in`. Together they paid `r format(lost_month, big.mark = ",")` USD per month, roughly `r lost_year_m` million USD a year. Winning a new customer costs more (ads, discounts, installation) than keeping one. So our question is: can we spot customers who are about to leave early enough to send them a retention offer, and who exactly should get it?
+:::
+
+## Data
+
+- **Telco Customer Churn** (IBM sample data, Kaggle): `r format(n_cust, big.mark = ",")` customers, one row each
+- **Target:** churn = Yes if the customer left in the last month
+- **`r n_pred` predictors:** contract, tenure, charges, services, payment, demographics
+- **Cleaning:** dropped the customer ID; `r n_blank` blank total charges set to 0 (brand-new, tenure 0)
+- Senior citizen 0/1 to No/Yes; "No internet/phone service" merged into "No"
+
+::: {.notes}
+The data is the Telco Customer Churn file from Kaggle, an IBM sample of `r format(n_cust, big.mark = ",")` home phone and internet customers. Each row is one customer, and churn says whether they left in the last month. After dropping the customer ID we keep `r n_pred` predictors. Cleaning: `r n_blank` customers had a blank total charge; they all have tenure zero, meaning they just joined and have not been billed yet, so zero is the right value, not a missing one. We turned senior citizen from 0/1 into No/Yes so it is treated as a category, and merged "No internet service" into "No", because a customer without internet clearly does not have online security either.
+:::
+
+## Question and approach
+
+- **Explore:** who leaves? (contract, tenure, monthly charges)
+- **Is it real?** two-sample t-test on monthly charges
+- **Predict:** logistic (full and small), LDA, QDA, naive Bayes, KNN on a `r train_pct`/`r 100 - train_pct` validation split
+- **Check:** 10-fold cross-validation for the logistic models
+- **Act:** odds ratios to explain churn; profit curve to choose who gets the offer
+
+::: {.notes}
+We follow the steps of the course. First we explore the data to see who leaves. Then we check with a t-test that the pattern we see is not just luck. Next we train six classification models from Chapter 4 on `r train_pct`% of the customers and test them on the other `r 100 - train_pct`%, the validation set approach from Chapter 5. Because one split can be lucky, we also use 10-fold cross-validation to compare the two logistic models. Finally we turn the model into a decision: odds ratios tell us why customers leave, and a profit curve tells us how risky a customer must be before the offer pays off.
+:::
+
+## Who leaves (1/2): contract type
+
+:::: {.columns}
+
+::: {.column width="60%"}
+```{r}
+#| fig-width: 6
+#| fig-height: 4.5
+contract_tbl %>%
+  ggplot(aes(x = contract, y = rate, fill = contract == "Month-to-month")) +
+  geom_col() +
+  geom_text(aes(label = paste0(round(rate, 1), "%")), vjust = -0.4, size = 6) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) + #room for the labels
+  scale_fill_manual(values = c("TRUE" = "darkred", "FALSE" = "darkgreen")) +
+  labs(title = paste0("Month-to-month customers leave\n", times_m2m, " times more often"),
+       x = "Contract", y = "% of customers who left") +
+  theme_pres
+```
+:::
+
+::: {.column width="40%"}
+- **Month-to-month:** `r rate_m2m`% left
+- **One year:** `r rate_1y`%, **two years:** `r rate_2y`%
+- `r share_m2m`% of customers are on month-to-month
+- No contract = nothing stops them from leaving
+:::
+
+::::
+
+::: {.notes}
+The clearest pattern is the contract. Among month-to-month customers, `r rate_m2m`% left, against `r rate_1y`% on one-year contracts and only `r rate_2y`% on two-year contracts. That is about `r times_m2m` times more. And month-to-month is not a small group: it is `r share_m2m`% of all customers. This makes sense: without a contract, leaving costs the customer nothing.
+:::
+
+## Who leaves (2/2): tenure and monthly charges
+
+:::: {.columns}
+
+::: {.column width="65%"}
+```{r}
+#| fig-width: 6.5
+#| fig-height: 4.5
+Data %>%
+  select(churn, tenure, monthlycharges) %>%
+  pivot_longer(c(tenure, monthlycharges), names_to = "variable", values_to = "value") %>%
+  mutate(variable = factor(recode(variable, "tenure" = "Tenure (months)",
+                                  "monthlycharges" = "Monthly charges (USD)"),
+                           levels = c("Tenure (months)", "Monthly charges (USD)"))) %>% #tenure panel first
+  ggplot(aes(x = value, fill = churn)) +
+  geom_density(alpha = 0.5) +
+  facet_wrap(~ variable, scales = "free") +
+  scale_fill_manual(values = churn_cols) +
+  labs(title = "Leavers (red) are new customers\nwith higher bills",
+       x = NULL, y = "Density (how common)") +
+  theme_pres
+```
+:::
+
+::: {.column width="35%"}
+- Median tenure: **`r med_ten_churn` months** for leavers vs **`r med_ten_stay`** for stayers
+- `r churn_year1`% of first-year customers left
+- Leavers pay **`r mean_churn` USD** a month vs `r mean_stay` USD
+:::
+
+::::
+
+::: {.notes}
+Two more patterns. Left panel: leavers, in red, are piled up at the start. The typical leaver had been with us `r med_ten_churn` months, the typical stayer `r med_ten_stay` months, and `r churn_year1`% of customers in their first year left. So the first year is the danger zone. Right panel: leavers are concentrated at the high bills, which is mostly fiber optic internet. On average they pay `r mean_churn` USD a month against `r mean_stay` USD for stayers. Next slide: is that gap real?
+:::
+
+## Is it real? Churners pay more each month
+
+:::: {.columns}
+
+::: {.column width="50%"}
+```{r}
+#| fig-width: 5.5
+#| fig-height: 4.5
+ci_tbl %>%
+  ggplot(aes(x = churn, y = avg, fill = churn)) +
+  geom_col() +
+  geom_errorbar(aes(ymin = low, ymax = high), width = 0.15) +
+  scale_fill_manual(values = churn_cols) +
+  scale_x_discrete(labels = c("No" = "Stayed", "Yes" = "Left")) +
+  labs(title = paste0("Leavers pay ", gap_mean, " USD more per month"),
+       x = NULL, y = "Average monthly charges (USD)") +
+  theme_pres
+```
+:::
+
+::: {.column width="50%"}
+- **H0:** churners and stayers pay the same monthly charges
+- Stayers: **`r mean_stay` USD**, leavers: **`r mean_churn` USD**
+- True gap likely between `r ci_gap[2]` and `r ci_gap[1]` USD
+- Two-sample t-test: **`r fmt_p2(t_res$p.value)`**
+- **Could this gap be just luck? `r ifelse(t_res$p.value < 0.05, "No", "Possibly")`**
+:::
+
+::::
+
+::: {.notes}
+We test the gap with a two-sample t-test. The null hypothesis is that churners and stayers pay the same average monthly charges. Stayers pay `r mean_stay` USD, leavers `r mean_churn` USD, a gap of `r gap_mean` USD. The 95% confidence interval says the true gap is between `r ci_gap[2]` and `r ci_gap[1]` USD; zero is not in that range. The p-value is `r fmt_p2(t_res$p.value)`: if there were really no difference, a gap this big would almost never happen by chance. So we reject H0: the gap is real, not luck. The error bars on the chart are the 95% range for each average, and they are tiny because we have thousands of customers.
+:::
+
+## Models and validation
+
+- **Validation set:** `set.seed(1)`, `r train_pct`% train / `r 100 - train_pct`% test (`r format(n.test, big.mark = ",")` customers)
+- **Six models:** logistic (full: `r n_pred`, small: `r n_small` predictors), LDA, QDA, naive Bayes, KNN
+- **KNN:** tenure and charges, scaled; k = `r paste(k_values, collapse = ", ")` tried, best k = `r best_k`
+- **Rule:** flag as leaver if probability > `r cut_default`; beat "nobody leaves" = `r base_acc`%
+- **10-fold CV error:** full `r cv_full_pct`%, small `r cv_small_pct`%: only `r cv_gap` pts apart, so we keep the small one
+
+::: {.notes}
+We split the customers once, with set.seed(1) so anyone gets the same split: `r train_pct`% to train and `r format(n.test, big.mark = ",")` customers to test. We fit six models: a full logistic regression with all `r n_pred` predictors, a small one with `r n_small` predictors, LDA, QDA, naive Bayes and KNN. KNN only works with numbers, so we used tenure, monthly and total charges, scaled so that dollars do not dominate months, and tried k from `r min(k_values)` to `r max(k_values)`; k = `r best_k` was best. Every model flags a customer as a leaver if the probability is above `r cut_default`. The bar to beat is `r base_acc`%: that is the accuracy of simply saying nobody leaves. Finally, 10-fold cross-validation gives an error of `r cv_full_pct`% for the full model and `r cv_small_pct`% for the small one. The difference is only `r cv_gap` points, so we prefer the small model: almost as accurate, and much easier to explain.
+:::
+
+## Model comparison: accuracy alone misleads
+
+```{r}
+kable(model_tbl)
+```
+
+::: {.notes}
+This table is on the `r format(n.test, big.mark = ",")` test customers. Look at the first row: saying "nobody leaves" is already `r base_acc`% accurate, but it catches zero churners. The best model reaches `r best_acc`%, only `r gain_acc` points more. That is why accuracy alone is misleading when only a quarter of customers leave. What matters for the business is recall, the share of real leavers we catch, and precision, the share of flagged customers who really leave. The full logistic model catches `r rec_full`% of leavers, so it still misses `r miss_full` of them. QDA catches more, `r rec_qda`%, but only `r prec_qda`% of the customers it flags really leave, so many offers would be wasted. Logistic regression gives the best balance, and we can change its cut-off, which we do on the profit slide.
+:::
+
+## What drives churn: odds ratios
+
+:::: {.columns}
+
+::: {.column width="60%"}
+```{r}
+#| fig-width: 6
+#| fig-height: 4.8
+or_tbl %>%
+  ggplot(aes(x = term, y = odds_ratio, color = Effect)) +
+  geom_segment(aes(xend = term, y = 1, yend = odds_ratio), linewidth = 1.2) +
+  geom_point(size = 3) +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  scale_y_log10(breaks = c(0.25, 0.5, 1, 2, 4)) + #so x2 and x0.5 are the same distance from 1
+  scale_color_manual(values = c("Raises churn" = "darkred", "Lowers churn" = "darkgreen")) +
+  coord_flip() +
+  labs(title = "Contracts and support keep customers",
+       subtitle = "vs month-to-month, DSL, bank transfer",
+       x = NULL, y = "Odds ratio (log scale, 1 = no effect)") +
+  theme_pres +
+  theme(plot.title.position = "plot") #title starts at the left edge, not cut off
+```
+:::
+
+::: {.column width="40%"}
+- **Month-to-month:** `r or_m2m` times the odds of leaving vs two-year
+- **Fiber optic:** `r or_fiber` times the odds vs DSL
+- **Electronic check:** `r or_echeck` times vs bank transfer
+- **Each extra year** as customer: `r or_year`% lower odds
+- **Tech support** `r or_tech`%, **online security** `r or_sec`% lower odds
+:::
+
+::::
+
+::: {.notes}
+These are odds ratios, exp of the coefficients, from the small logistic model. Red increases churn, green reduces it, and 1 means no effect. Holding the other variables fixed: a month-to-month customer has `r or_m2m` times the odds of leaving of a two-year customer. Fiber optic customers have `r or_fiber` times the odds of DSL customers, maybe because fiber is more expensive or there is competition. Paying by electronic check gives `r or_echeck` times the odds of an automatic bank transfer. Each extra year as a customer cuts the odds by `r or_year`%. And customers with tech support or online security have `r or_tech`% and `r or_sec`% lower odds. Careful: these are odds, not probabilities, and they show association, not proof of cause.
+:::
+
+## Who to target: choose the cut-off by profit
+
+:::: {.columns}
+
+::: {.column width="60%"}
+```{r}
+#| fig-width: 6.5
+#| fig-height: 4.8
+profit_tbl %>%
+  ggplot(aes(x = cutoff, y = profit / 1000)) +
+  geom_line(color = "darkgreen", linewidth = 1.2) +
+  geom_point(color = "darkgreen", size = 2) +
+  geom_vline(xintercept = best_cut, linetype = "dashed", color = "darkred") +
+  geom_hline(yintercept = 0) +
+  labs(title = paste0("Profit peaks when we target\ncustomers above ", best_cut),
+       subtitle = paste0("Assumptions: offer costs ", offer_months, " month of charges;\nit keeps ", save_pct, "% of churners; a lost customer\ncosts ", loss_months, " months of charges"),
+       x = "Cut-off (offer if churn probability is above)", y = "Profit (thousand USD)") +
+  theme_pres
+```
+:::
+
+::: {.column width="40%"}
+- **Best cut-off: `r best_cut`** (not the default `r cut_default`)
+- Profit on test customers: **`r format(best_profit, big.mark = ",")` USD**, `r extra_vs_05`% more than at `r cut_default`
+- Offer goes to `r format(n_target, big.mark = ",")` customers (`r pct_target`%)
+- It reaches **`r catch_best`%** of the real leavers
+- About **`r profit_k_year` thousand USD** for the whole customer base
+:::
+
+::::
+
+::: {.notes}
+Now we turn probabilities into a decision. Assumptions, clearly labelled: the offer costs one month of the customer's charges; it keeps `r save_pct`% of the leavers who get it; and losing a customer costs `r loss_months` months of charges. For each cut-off from `r min(cutoffs)` to `r max(cutoffs)`, we send the offer to every test customer above it and add up the money kept minus the cost of the offers. Profit peaks at `r best_cut`, not at `r cut_default`. Why lower? Missing a leaver costs `r loss_months` months, while a wasted offer costs only one, so it pays to cast a wider net: the offer breaks even if just `r break_even`% of the people who get it are real leavers. At `r best_cut` we target `r pct_target`% of customers, reach `r catch_best`% of leavers, and earn `r format(best_profit, big.mark = ",")` USD on the test set, about `r profit_k_year` thousand USD if scaled to all customers.
+:::
+
+## Recommendation
+
+- **Send the retention offer to every customer with churn probability above `r best_cut`**
+- Priority: **month-to-month, fiber optic, electronic check, first year**
+- Offer what lowers churn: **a discount for a one- or two-year contract**, free tech support and online security
+- Re-score customers every month with the small logistic model
+- Start with a pilot to measure the real save rate (we assumed `r save_pct`%)
+
+::: {.notes}
+Our recommendation, like the 20% cap in our midterm, is one number: send the offer to everyone whose predicted churn probability is above `r best_cut`. In practice that is mostly month-to-month customers, on fiber, paying by electronic check, in their first year. The offer should push them toward what keeps customers: a longer contract, tech support and online security. The model is cheap to run, so customers can be re-scored every month. Because the `r save_pct`% save rate is an assumption, we would start with a pilot on part of the targeted group to measure it before rolling out.
+:::
+
+## Limitations
+
+- Profit depends on **our assumptions** (`r save_pct`% saved, `r loss_months`-month value, offer cost)
+- **Association, not cause:** a contract may not *make* customers stay
+- One snapshot in time; sample IBM data, not a real company
+- KNN's k and the cut-off were picked on the test set, so those scores are a bit optimistic
+- Only methods from class: no tree models or tuning beyond k
+
+::: {.notes}
+Some honest limits. The profit numbers move with our assumptions; if the offer saves fewer than `r save_pct`% of leavers, the best cut-off moves up. Our models show association, not causation: customers on two-year contracts may stay because they were loyal already, not because of the contract. The data is one snapshot from IBM sample data, so a real company would need to retrain on its own customers. We chose KNN's k and the profit cut-off on the same test set we report, so those results are slightly optimistic; cross-validation would fix that. And we used only the methods from Chapters 4 and 5.
+:::
+
+## Code (1/3): cleaning
+
+```{r}
+#| echo: true
+#| eval: false
+Data <- read_csv("data/raw/telco_churn.csv")
+names(Data) <- tolower(gsub("[^A-Za-z0-9]+", "_",
+                            names(Data)))
+no_service <- c("No internet service",
+                "No phone service")
+Data <- Data %>%
+  select(-customerid) %>% #an id, not a predictor
+  mutate(totalcharges = replace_na(totalcharges, 0),
+         seniorcitizen = ifelse(seniorcitizen == 1,
+                                "Yes", "No"),
+         across(where(is.character),
+                ~ ifelse(.x %in% no_service, "No", .x)),
+         across(where(is.character), as.factor),
+         churn = factor(churn, levels = c("No", "Yes")))
+```
+
+::: {.notes}
+This is our cleaning code. We clean the column names with the same base R line as in our midterm, so "TotalCharges" becomes "totalcharges". Then we drop the customer ID, set the blank total charges of the `r n_blank` new customers to zero, turn senior citizen from 0/1 into No/Yes, merge "No internet service" and "No phone service" into "No", turn the text columns into factors, and make churn a factor with "No" first. That order matters: R then models the probability of "Yes", leaving.
+:::
+
+## Code (2/3): logistic model, confusion matrix
+
+```{r}
+#| echo: true
+#| eval: false
+set.seed(1)
+train <- sample(n_cust, round(0.7 * n_cust)) #70% train
+Data.test <- Data[-train, ]
+churn.test <- Data$churn[-train]
+glm.fits <- glm(churn ~ ., data = Data,
+                family = binomial, subset = train)
+glm.probs <- predict(glm.fits, Data.test,
+                     type = "response")
+glm.pred <- rep("No", n.test)
+glm.pred[glm.probs > 0.5] <- "Yes"
+cm <- table(glm.pred, churn.test) #confusion matrix
+mean(glm.pred == churn.test) #accuracy
+cm["Yes", "Yes"] / sum(cm[, "Yes"]) #recall
+cm["Yes", "Yes"] / sum(cm["Yes", ]) #precision
+```
+
+::: {.notes}
+This follows the Chapter 4 and 5 labs. We set the seed so the split is the same every time, and sample `r train_pct`% of the rows for training. We fit the logistic regression on the training rows only, predict probabilities for the test customers, start with everyone as "No", and switch to "Yes" those above 0.5. table() gives the confusion matrix and mean() the accuracy. Recall is the churners we caught divided by all real churners, the column total; precision is the churners we caught divided by everyone we flagged, the row total. LDA, QDA and naive Bayes use the same formula; KNN uses scale() and knn().
+:::
+
+## Code (3/3): cross-validation and profit cut-off
+
+```{r}
+#| echo: true
+#| eval: false
+cost <- function(r, pi = 0) mean(abs(r - pi) > 0.5)
+glm.fit.full <- glm(churn ~ ., data = Data,
+                    family = binomial)
+set.seed(1)
+cv.glm(Data, glm.fit.full, cost, K = 10)$delta[1]
+cutoffs <- seq(0.1, 0.9, by = 0.05)
+profit <- rep(0, length(cutoffs))
+for (i in 1:length(cutoffs)) {
+  target <- glm.probs2 > cutoffs[i] #who gets the offer
+  kept  <- sum(save_rate * loss_months *
+               bill[target & churner]) #money kept
+  spent <- sum(offer_months * bill[target]) #offers
+  profit[i] <- kept - spent
+}
+```
+
+::: {.notes}
+Top: 10-fold cross-validation from the Chapter 5 lab. The cost function counts a prediction as wrong when the true 0/1 outcome and the predicted probability are more than 0.5 apart, so delta gives the cross-validated error rate. We run it with the same seed for both logistic models so they use the same folds. Bottom: the profit loop. For each cut-off we target the test customers above it, add the revenue we keep (`r save_pct`% of `r loss_months` months of each leaver's bill) and subtract the cost of the offers (`r offer_months` month each). Then which.max(profit) gives the best cut-off, `r best_cut`.
+:::
+
+## Conclusion
+
+- **The problem:** `r churn_rate`% of customers left, about `r lost_year_m` million USD a year in lost bills
+- **Who leaves:** month-to-month (`r times_m2m` times more often), fiber, electronic check, first year
+- **It is real:** leavers pay `r gap_mean` USD more a month, and the gap is not luck (`r fmt_p2(t_res$p.value)`)
+- **Prediction:** logistic regression is best, `r best_acc`% accuracy vs `r base_acc`% for "nobody leaves"
+- **Action:** offer to customers above **`r best_cut`** probability: reaches `r catch_best`% of leavers, about `r profit_k_year` thousand USD profit
+
+::: {.notes}
+To conclude, back to our question: which customers are about to leave, and who should get a retention offer? Churn is a real cost: `r churn_rate`% of customers left, taking about `r lost_year_m` million USD a year with them. The ones who leave are month-to-month customers, who leave `r times_m2m` times more often than two-year customers, plus fiber optic users, people paying by electronic check and customers in their first year. The t-test showed their higher bills are a real difference, not luck. Logistic regression predicted churn best, `r best_acc`% accuracy against `r base_acc`% for just saying nobody leaves, and it is the easiest to explain. Finally, the profit curve gives one clear number: send the offer to every customer whose churn probability is above `r best_cut`. That reaches `r catch_best`% of the leavers and, under our assumptions, earns about `r profit_k_year` thousand USD. Thank you, we are happy to take questions.
+:::
